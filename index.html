@@ -65,7 +65,7 @@ textarea{width:100%;box-sizing:border-box;height:40vh;border:1px solid var(--lin
 
 <div class="top">
   <h1>실시간번역기</h1>
-  <div class="status"><span id="dot" class="dot"></span><span id="stat">대기</span></div>
+  <div class="status"><span id="dot" class="dot"></span><span id="stat">대기</span><span id="lvl"></span></div>
   <button class="icon" id="btnSettings" type="button">설정</button>
 </div>
 
@@ -111,6 +111,9 @@ textarea{width:100%;box-sizing:border-box;height:40vh;border:1px solid var(--lin
 <script>
 (() => {
 const $ = id => document.getElementById(id);
+// 예상치 못한 오류도 화면 상단에 표시 (아무 반응 없음 방지)
+window.addEventListener("error",e=>{ const s=$("stat"); if(s) s.textContent="오류: "+e.message; });
+window.addEventListener("unhandledrejection",e=>{ const s=$("stat"); if(s) s.textContent="오류: "+(e.reason?.message||e.reason); });
 const cfg = {okey:"", akey:"", src:"", tgt:"한국어", rev:"English", mode:"standard", gloss:"", audio:"both", v:2};
 const store = {
   load(){ try{ const s=JSON.parse(localStorage.getItem("rt_cfg")||"{}"); if(!s.v&&s.mode==="quality") s.mode="standard"; Object.assign(cfg,s,{v:2}); }catch(e){} },  // 예전 기본값(Sonnet)은 새 기본값으로
@@ -221,8 +224,8 @@ async function pump(){
 }
 
 // ---------- 소리 입력 + 발화 분할 ----------
-const RATE=16000, MINSP=0.6, SIL=0.006;
-let ctx, streams=[], nodes=[], wake, running=false;
+const RATE=16000, MINSP=0.6, SIL=0.004;
+let ctx, streams=[], nodes=[], wake, running=false, lvlT=0;
 // 노트북(화면 공유 가능한 브라우저)이면 회의 소리 선택 표시. 폰은 마이크만
 const CAN_SYS=!!navigator.mediaDevices?.getDisplayMedia && !/Android|iPhone|iPad|Mobile/i.test(navigator.userAgent);
 if(CAN_SYS){ $("srcSel").hidden=false; $("srcSel").value=cfg.audio; $("srcSel").onchange=()=>{ cfg.audio=$("srcSel").value; store.save(); };
@@ -245,8 +248,10 @@ function listen(ms, tag){
     const inp=e.inputBuffer.getChannelData(0); const n=Math.floor(inp.length/ratio); const blk=new Float32Array(n);
     for(let i=0;i<n;i++){ const a=Math.floor(i*ratio), b=Math.min(inp.length,Math.floor((i+1)*ratio)); let acc=0; for(let k=a;k<b;k++) acc+=inp[k]; blk[i]=acc/Math.max(1,b-a); }  // 구간 평균으로 줄여 소리 뭉개짐 방지
     let s=0; for(let i=0;i<n;i++) s+=blk[i]*blk[i]; const rms=Math.sqrt(s/n), dt=n/RATE;
-    if(rms<noise*3) noise=noise*0.95+rms*0.05;  // 주변 소음 수준을 계속 추적
-    const th=Math.max(SIL, noise*2.5);
+    // 주변 소음 수준은 조용한 구간에서만 추적 (작은 말소리가 소음으로 잡혀 기준이 올라가는 것 방지)
+    const th=Math.min(0.02, Math.max(SIL, noise*2));
+    if(rms<th) noise=noise*0.98+rms*0.02;
+    if(!tag){ const now=Date.now(); if(now-lvlT>300){ lvlT=now; $("lvl").textContent=" "+"▁▂▃▄▅▆▇█"[Math.min(7,Math.floor(Math.sqrt(rms/0.1)*8))]; } }  // 소리 크기 표시
     if(rms>=th){ buf.push(blk); sp+=dt; sil=0; } else if(buf.length){ buf.push(blk); sil+=dt; if(sil>=PAUSE) flush(); }
     if(sp>=MAXSP) flush();
   };
@@ -267,20 +272,25 @@ async function start(){
     }catch(e){ setStat("공유 취소됨"); return; }
   }
   if(mode!=="sys"){
-    try{ mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:mode==="both",noiseSuppression:true,autoGainControl:true}}); streams.push(mic); }
+    try{ mic=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:mode==="both"||!CAN_SYS,noiseSuppression:true,autoGainControl:true}}); streams.push(mic); }
     catch(e){ if(!sysAudio){ setStat("마이크 권한 필요"); alert("마이크 사용을 허용해 주세요. 허용 창이 안 뜨면 이 페이지를 Safari/Chrome 에서 직접 여세요."); return; } }
   }
-  ctx=new (window.AudioContext||window.webkitAudioContext)(); await ctx.resume();
+  if(!ctx||ctx.state==="closed") ctx=new (window.AudioContext||window.webkitAudioContext)();
+  await ctx.resume();
+  if(ctx.state!=="running"){ setStat("소리 처리 시작 안 됨 — 다시 눌러 주세요"); stop(); return; }
   if(sysAudio) listen(sysAudio,"");
   if(mic) listen(mic, sysAudio?"(나) ":"");
   try{ wake=await navigator.wakeLock?.request("screen"); }catch(e){}
   running=true; for(const k in lastSrcBy) delete lastSrcBy[k]; $("btnStart").textContent="듣기 정지"; $("btnStart").classList.add("on"); $("srcSel").disabled=true; setStat("듣는 중",true);
 }
 function stop(){
-  nodes.forEach(n=>n.disconnect()); streams.forEach(s=>s.getTracks().forEach(t=>t.stop())); ctx?.close(); wake?.release?.(); wake=null;
+  nodes.forEach(n=>n.disconnect()); streams.forEach(s=>s.getTracks().forEach(t=>t.stop())); ctx?.close(); ctx=null; wake?.release?.(); wake=null; $("lvl").textContent="";
   running=false; $("btnStart").textContent="듣기 시작"; $("btnStart").classList.remove("on"); $("srcSel").disabled=false; setStat("정지");
 }
-$("btnStart").onclick=()=>{ if(!cfg.okey||!cfg.akey) return openSettings(); running?stop():start(); };
+$("btnStart").onclick=()=>{ if(!cfg.okey||!cfg.akey) return openSettings(); if(running) return stop();
+  // iPhone 은 버튼을 누른 그 순간에 소리 처리를 시작해야 함 (마이크 허용을 기다린 뒤엔 막힘)
+  try{ ctx=new (window.AudioContext||window.webkitAudioContext)(); ctx.resume(); }catch(e){}
+  setStat("시작 중…"); start(); };
 
 // ---------- 항상 위에 떠 있는 자막창 (Chrome·Edge) ----------
 $("btnPip").onclick=async()=>{
